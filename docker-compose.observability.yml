@@ -29,6 +29,9 @@ services:
       - prometheus_data:/prometheus
     networks:
       - app-network
+      # library-svc намеренно не в app-network (изолирован за library-gateway), поэтому метрики
+      # он отдаёт только тем, кто стоит в этой сети; доступ внутри ограничен политикой mTLS.
+      - library-gateway
 
   loki:
     image: grafana/loki:3.3.2
@@ -103,7 +106,7 @@ services:
       - app-network
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: cadvisor
     profiles: ["observability"]
     restart: unless-stopped
