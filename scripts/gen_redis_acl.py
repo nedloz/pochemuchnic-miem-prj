@@ -42,7 +42,7 @@ USERS = {
 # Пользователь redis_exporter (docker-compose.observability.yml): ключей не видит, только
 # служебная статистика.
 EXPORTER_USER = ("prometheus", "REDIS_PROMETHEUS_PASSWORD")
-EXPORTER_RULES = "resetkeys resetchannels -@all +ping +info +config|get +dbsize +slowlog|get +latency|latest +client|list"
+EXPORTER_RULES = "resetkeys resetchannels -@all +ping +info +config|get +dbsize +slowlog|get +latency|latest +client|list +client|setname"
 
 
 def read_env() -> dict[str, str]:
