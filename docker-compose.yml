@@ -258,9 +258,14 @@ services:
     # Порт наружу не публикуется: снаружи должен быть виден только nginx.
     # ports:
     #   - "127.0.0.1:${EMBEDDING_PUBLIC_PORT}:8000"
-    env_file:
-      - ./services/embedding-svc/.env
     environment:
+      MAX_TEXTS_PER_REQUEST: ${EMBEDDING_MAX_TEXTS_PER_REQUEST:-256}
+      MAX_TEXT_CHARS: ${EMBEDDING_MAX_TEXT_CHARS:-20000}
+      MAX_TOTAL_CHARS: ${EMBEDDING_MAX_TOTAL_CHARS:-1000000}
+      MODEL_LOAD_RETRY_WAIT_SEC: ${EMBEDDING_MODEL_LOAD_RETRY_WAIT_SEC:-5}
+      MODEL_LOAD_RETRY_MAX_WAIT_SEC: ${EMBEDDING_MODEL_LOAD_RETRY_MAX_WAIT_SEC:-300}
+      ENCODE_BATCH_SIZE: ${EMBEDDING_ENCODE_BATCH_SIZE:-8}
+      RELEASE_GPU_CACHE: ${EMBEDDING_RELEASE_GPU_CACHE:-true}
       # Без PKI вызывающего подтвердить нечем; с docker-compose.mtls.yml режим mtls (по умолчанию в коде).
       INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-insecure}
       EMBEDDER_MODEL_NAME: ${EMBEDDER_MODEL_NAME}
@@ -295,14 +300,31 @@ services:
     restart: unless-stopped
     # ports:
     #   - "${AUTH_PUBLIC_PORT}:8000"
-    env_file:
-      - ./services/auth-svc/.env
     environment:
+      REFRESH_TOKEN_EXPIRE_MINUTES: ${AUTH_REFRESH_TOKEN_EXPIRE_MINUTES:-43200}
+      EMAIL_VERIFY_TOKEN_EXPIRE_MINUTES: ${AUTH_EMAIL_VERIFY_TOKEN_EXPIRE_MINUTES:-1440}
+      PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: ${AUTH_PASSWORD_RESET_TOKEN_EXPIRE_MINUTES:-60}
+      FRONTEND_BASE_URL: ${AUTH_FRONTEND_BASE_URL:-http://localhost}
+      SMTP_HOST: ${AUTH_SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT: ${AUTH_SMTP_PORT:-587}
+      SMTP_USER: ${AUTH_SMTP_USER:-}
+      SMTP_PASSWORD: ${AUTH_SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${AUTH_SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${AUTH_SMTP_USE_SSL:-false}
+      EMAIL_FROM: ${AUTH_EMAIL_FROM:-}
+      PROFILE_CACHE_TTL_SECONDS: ${AUTH_PROFILE_CACHE_TTL_SECONDS:-300}
+      SECRET_KEY: ${AUTH_SECRET_KEY:-CHANGE_ME}
+      ALGORITHM: ${AUTH_ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${AUTH_ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      ADMIN_SESSION_COOKIE_NAME: ${AUTH_ADMIN_SESSION_COOKIE_NAME:-admin_session}
+      ADMIN_SESSION_EXPIRE_MINUTES: ${AUTH_ADMIN_SESSION_EXPIRE_MINUTES:-30}
+      ADMIN_SESSION_COOKIE_PATH: ${AUTH_ADMIN_SESSION_COOKIE_PATH:-/admin}
+      ADMIN_SESSION_COOKIE_SECURE: ${AUTH_ADMIN_SESSION_COOKIE_SECURE:-false}
       # Без PKI вызывающего подтвердить нечем; с docker-compose.mtls.yml режим mtls (по умолчанию в коде).
       INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-insecure}
       # PORT здесь не задаём: порт зашит в CMD Dockerfile'а (8000), а переменная
       # AUTH_INTERNAL_PORT нигде не определена — compose ругался на пустое значение.
-      DATABASE_URL: ${AUTH_DATABASE_URL}
+      DATABASE_URL: ${AUTH_DATABASE_URL:-postgresql+asyncpg://${AUTH_DB_USER}:${AUTH_DB_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}}
       REDIS_URL: redis://${REDIS_HOST}:6379/0
       # Аватары пользователей лежат в отдельном бакете MinIO
       MINIO_ENDPOINT: ${MINIO_ENDPOINT}
@@ -331,13 +353,22 @@ services:
     restart: unless-stopped
     # Порт намеренно не публикуется: у сервиса нет собственной аутентификации, и снаружи
     # он должен быть доступен только через nginx, который проверяет JWT (auth_request).
-    env_file:
-      - ./services/library-svc/.env
     environment:
+      PREVIEW_CONVERT_TIMEOUT_SEC: ${LIBRARY_PREVIEW_CONVERT_TIMEOUT_SEC:-120}
+      PREVIEW_MAX_SOURCE_BYTES: ${LIBRARY_PREVIEW_MAX_SOURCE_BYTES:-52428800}
+      PREVIEW_MAX_CONCURRENCY: ${LIBRARY_PREVIEW_MAX_CONCURRENCY:-2}
+      PREVIEW_CACHE_DIR: ${LIBRARY_PREVIEW_CACHE_DIR:-/tmp/library-preview-cache}
+      PREVIEW_CACHE_MAX_BYTES: ${LIBRARY_PREVIEW_CACHE_MAX_BYTES:-536870912}
+      MINIO_DOWNLOAD_MAX_CONCURRENCY: ${LIBRARY_MINIO_DOWNLOAD_MAX_CONCURRENCY:-4}
+      TREE_REFRESH_SEC: ${LIBRARY_TREE_REFRESH_SEC:-60}
+      TREE_RETRY_BASE_SEC: ${LIBRARY_TREE_RETRY_BASE_SEC:-2}
+      TREE_RETRY_MAX_SEC: ${LIBRARY_TREE_RETRY_MAX_SEC:-30}
+      DOCUMENT_COUNTS_INTERVAL_SEC: ${LIBRARY_DOCUMENT_COUNTS_INTERVAL_SEC:-30}
+      GRADES_ACADEMIC_YEAR: ${LIBRARY_GRADES_ACADEMIC_YEAR:-}
       POSTGRES_USER: ${LIBRARY_DB_USER}
       POSTGRES_PASSWORD: ${LIBRARY_DB_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
-      DATABASE_URL: ${LIBRARY_DATABASE_URL}
+      DATABASE_URL: ${LIBRARY_DATABASE_URL:-postgresql+asyncpg://${LIBRARY_DB_USER}:${LIBRARY_DB_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}}
       MINIO_ENDPOINT: ${MINIO_ENDPOINT}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
@@ -364,14 +395,30 @@ services:
     # Порт намеренно не публикуется. chat-svc не проверяет JWT сам: nginx после auth_request
     # передаёт подписанный auth-svc контекст пользователя (X-User-Context), и подпись проверяется
     # здесь. Прямой доступ к контейнеру подделать пользователя больше не позволяет.
-    env_file:
-      - ./services/chat-svc/.env
     environment:
+      SERVICE_NAME: chat-svc
+      AUTH_PROFILE_URL: http://auth-svc:8000/internal/users/{user_id}/profile
+      LLM_STREAM_URL: http://graph-rag-svc:8000/generate
+      LLM_CANCEL_URL: http://graph-rag-svc:8000/cancel
+      APP_NAME: ${CHAT_APP_NAME:-chat-svc}
+      LOG_LEVEL: ${CHAT_LOG_LEVEL:-INFO}
+      USER_ID_HEADER_NAME: ${CHAT_USER_ID_HEADER_NAME:-x-user-id}
+      HTTP_TIMEOUT_SEC: ${CHAT_HTTP_TIMEOUT_SEC:-180.0}
+      REDIS_PROFILE_TTL_SEC: ${CHAT_REDIS_PROFILE_TTL_SEC:-3600}
+      REDIS_SESSION_TTL_SEC: ${CHAT_REDIS_SESSION_TTL_SEC:-3600}
+      REDIS_CONNECTION_TTL_SEC: ${CHAT_REDIS_CONNECTION_TTL_SEC:-600}
+      REDIS_RECENT_MESSAGES_LIMIT: ${CHAT_REDIS_RECENT_MESSAGES_LIMIT:-20}
+      REDIS_RECENT_MESSAGES_TTL_SEC: ${CHAT_REDIS_RECENT_MESSAGES_TTL_SEC:-86400}
+      HISTORY_PAGE_SIZE_DEFAULT: ${CHAT_HISTORY_PAGE_SIZE_DEFAULT:-20}
+      HISTORY_PAGE_SIZE_MAX: ${CHAT_HISTORY_PAGE_SIZE_MAX:-50}
+      LLM_HISTORY_MESSAGES: ${CHAT_LLM_HISTORY_MESSAGES:-20}
+      STREAM_DB_FLUSH_EVERY_CHARS: ${CHAT_STREAM_DB_FLUSH_EVERY_CHARS:-120}
+      STREAM_DB_FLUSH_EVERY_MS: ${CHAT_STREAM_DB_FLUSH_EVERY_MS:-400}
       # Без PKI вызывающего подтвердить нечем; с docker-compose.mtls.yml режим mtls (по умолчанию в коде).
       INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-insecure}
       APP_HOST: 0.0.0.0
       APP_PORT: 8000
-      POSTGRES_URL: ${CHAT_DATABASE_URL}
+      POSTGRES_URL: ${CHAT_DATABASE_URL:-postgresql+asyncpg://${CHAT_DB_USER}:${CHAT_DB_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}}
       REDIS_URL: redis://${REDIS_HOST}:6379/0
       REDIS_CHANNEL: ws:broadcast
       # Подписанный контекст пользователя от nginx вместо голых X-User-Id / X-User-Role
@@ -392,12 +439,35 @@ services:
     # Порт наружу не публикуется: снаружи должен быть виден только nginx.
     # ports:
     #   - "127.0.0.1:${GRAPH_RAG_PUBLIC_PORT}:8000"
-    env_file:
-      - ./services/graph-rag-svc/.env
     environment:
+      APP_NAME: ${GRAPH_APP_NAME:-graph-rag-svc}
+      LOG_LEVEL: ${GRAPH_LOG_LEVEL:-INFO}
+      EMBEDDING_STARTUP_RETRIES: ${GRAPH_EMBEDDING_STARTUP_RETRIES:-30}
+      EMBEDDING_STARTUP_RETRY_WAIT_SEC: ${GRAPH_EMBEDDING_STARTUP_RETRY_WAIT_SEC:-5}
+      LLM_MODEL: ${GRAPH_LLM_MODEL:-default}
+      INDEX_REFRESH_INTERVAL_SEC: ${GRAPH_INDEX_REFRESH_INTERVAL_SEC:-60}
+      LLM_HTTP_CONCURRENCY: ${GRAPH_LLM_HTTP_CONCURRENCY:-1}
+      MAX_QUEUE_SIZE: ${GRAPH_MAX_QUEUE_SIZE:-100}
+      LLM_REQUEST_TIMEOUT_SEC: ${GRAPH_LLM_REQUEST_TIMEOUT_SEC:-180}
+      LLM_CONNECT_TIMEOUT_SEC: ${GRAPH_LLM_CONNECT_TIMEOUT_SEC:-10}
+      BRIDGE_SEND_TIMEOUT_SEC: ${GRAPH_BRIDGE_SEND_TIMEOUT_SEC:-15}
+      BRIDGE_STARTUP_WAIT_SEC: ${GRAPH_BRIDGE_STARTUP_WAIT_SEC:-15}
+      SYNC_RESPONSE_TIMEOUT_SEC: ${GRAPH_SYNC_RESPONSE_TIMEOUT_SEC:-300}
+      MAX_QUESTION_CHARS: ${GRAPH_MAX_QUESTION_CHARS:-4000}
+      MAX_HISTORY_MESSAGE_CHARS: ${GRAPH_MAX_HISTORY_MESSAGE_CHARS:-4000}
+      MAX_HISTORY_CHARS: ${GRAPH_MAX_HISTORY_CHARS:-24000}
+      FAIL_CLOSED_ON_INJECTION: ${GRAPH_FAIL_CLOSED_ON_INJECTION:-false}
+      HISTORY_MESSAGES_FOR_EXTRACTION: ${GRAPH_HISTORY_MESSAGES_FOR_EXTRACTION:-4}
+      MAX_CHUNKS_TO_USE: ${GRAPH_MAX_CHUNKS_TO_USE:-8}
+      GRAPH_EXTRACTION_MODEL: ${GRAPH_EXTRACTION_MODEL:-}
+      GRAPH_WINDOW_SIZE: ${GRAPH_WINDOW_SIZE:-4}
+      GRAPH_WINDOW_STEP: ${GRAPH_WINDOW_STEP:-3}
+      ENTITY_SIMILARITY_THRESHOLD: ${GRAPH_ENTITY_SIMILARITY_THRESHOLD:-0.86}
+      GRAPH_TRAVERSAL_MAX_HOPS: ${GRAPH_TRAVERSAL_MAX_HOPS:-2}
+      GRAPH_BUILD_API_ENABLED: ${GRAPH_BUILD_API_ENABLED:-false}
       # Без PKI вызывающего подтвердить нечем; с docker-compose.mtls.yml режим mtls (по умолчанию в коде).
       INTERNAL_AUTH_MODE: ${INTERNAL_AUTH_MODE:-insecure}
-      DATABASE_URL: ${GRAPH_RAG_DATABASE_URL}
+      DATABASE_URL: ${GRAPH_RAG_DATABASE_URL:-postgresql+asyncpg://${GRAPH_DB_USER}:${GRAPH_DB_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}}
       EMBEDDING_SVC_URL: http://embedding-svc:8000
       EMBEDDING_DIM: ${EMBEDDING_DIM}
       HF_HOME: /app/.cache/huggingface
@@ -426,10 +496,23 @@ services:
     container_name: ingest-worker
     restart: unless-stopped
     # Порт не публикуется: это background worker без HTTP-сервера.
-    env_file:
-      - ./services/ingest-worker/.env
     environment:
-      DATABASE_URL: ${INGESTWOKRER_DATABASE_URL}
+      EMBED_BATCH_SIZE: ${INGEST_EMBED_BATCH_SIZE:-64}
+      EMBED_REQUEST_TIMEOUT_SEC: ${INGEST_EMBED_REQUEST_TIMEOUT_SEC:-120}
+      EMBED_STARTUP_RETRIES: ${INGEST_EMBED_STARTUP_RETRIES:-30}
+      EMBED_STARTUP_RETRY_WAIT_SEC: ${INGEST_EMBED_STARTUP_RETRY_WAIT_SEC:-5}
+      INGEST_MAX_ATTEMPTS: ${INGEST_MAX_ATTEMPTS:-5}
+      INGEST_RETRY_BASE_SEC: ${INGEST_RETRY_BASE_SEC:-30}
+      INGEST_RETRY_MAX_SEC: ${INGEST_RETRY_MAX_SEC:-3600}
+      INGEST_PROCESSING_TIMEOUT_SEC: ${INGEST_PROCESSING_TIMEOUT_SEC:-1800}
+      INGEST_NOTIFY_CHANNEL: ${INGEST_NOTIFY_CHANNEL:-ingest_jobs}
+      INGEST_POLL_FALLBACK_SEC: ${INGEST_POLL_FALLBACK_SEC:-60}
+      INGEST_POLL_DEGRADED_SEC: ${INGEST_POLL_DEGRADED_SEC:-5}
+      INGEST_NO_FILE_GRACE_SEC: ${INGEST_NO_FILE_GRACE_SEC:-300}
+      MAX_FILE_SIZE_MB: ${INGEST_MAX_FILE_SIZE_MB:-50}
+      HEARTBEAT_INTERVAL_SEC: ${INGEST_HEARTBEAT_INTERVAL_SEC:-10}
+      QUEUE_DEPTH_INTERVAL_SEC: ${INGEST_QUEUE_DEPTH_INTERVAL_SEC:-15}
+      DATABASE_URL: ${INGEST_DATABASE_URL:-postgresql+asyncpg://${INGEST_DB_USER}:${INGEST_DB_PASSWORD}@${POSTGRES_HOST}:5432/${POSTGRES_DB}}
       EMBEDDING_SVC_URL: http://embedding-svc:8000
       EMBEDDING_DIM: ${EMBEDDING_DIM}
       # Воркер читает S3_*, а не MINIO_*, как остальные сервисы. Значения берём из тех же
@@ -466,14 +549,23 @@ services:
       context: ./services/db-svc
       dockerfile: Dockerfile
     container_name: db-svc
-    env_file:
-      - ./services/db-svc/.env
     environment:
+      APP_NAME: ${DBSVC_APP_NAME:-dbservice}
+      DBSVC_DB_WAIT_ATTEMPTS: ${DBSVC_DB_WAIT_ATTEMPTS:-30}
+      DBSVC_DB_WAIT_DELAY_SEC: ${DBSVC_DB_WAIT_DELAY_SEC:-2}
+      CORPUS_COUNTS_INTERVAL_SEC: ${DBSVC_CORPUS_COUNTS_INTERVAL_SEC:-60}
+      GRAPH_RAG_TIMEOUT_SEC: ${DBSVC_GRAPH_RAG_TIMEOUT_SEC:-60}
+      DBSVC_IMPORT_MAX_BYTES: ${DBSVC_IMPORT_MAX_BYTES:-10485760}
+      IMPORT_ZIP_MAX_FILES: ${DBSVC_IMPORT_ZIP_MAX_FILES:-1000}
+      IMPORT_ZIP_MAX_TOTAL_MB: ${DBSVC_IMPORT_ZIP_MAX_TOTAL_MB:-2048}
+      IMPORT_ZIP_MAX_FILE_MB: ${DBSVC_IMPORT_ZIP_MAX_FILE_MB:-200}
+      MINIO_PUBLIC_ENDPOINT: ${DBSVC_MINIO_PUBLIC_ENDPOINT:-localhost:9000}
+      MINIO_PUBLIC_SECURE: ${DBSVC_MINIO_PUBLIC_SECURE:-false}
       # Своя роль без прав владельца и DDL (infra/db/init/roles), а не суперпользователь.
       POSTGRES_USER: ${DBSVC_DB_USER}
       POSTGRES_PASSWORD: ${DBSVC_DB_PASSWORD}
       POSTGRES_HOST: ${POSTGRES_HOST}
-      POSTGRES_PORT: ${POSTGRES_PORT}
+      POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB}
       # Подписанный контекст пользователя от nginx вместо голых X-User-Id / X-User-Role
       # (services/auth-svc/app/user_context.py). Ключи выпускает scripts/gen_user_context_keys.py.

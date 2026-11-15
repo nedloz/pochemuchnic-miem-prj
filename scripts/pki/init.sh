@@ -43,10 +43,10 @@ cp "$PKI_DIR/root/root_ca.crt" "$PKI_DIR/root_ca.crt"
 
 info "промежуточный сертификат и конфигурация CA (том $PKI_CA_VOLUME)"
 docker volume create "$PKI_CA_VOLUME" >/dev/null
-# Работает от пользователя step (uid 1000) — под ним же запускается step-ca. Пароли
+# Инициализация от root контейнера: UID пользователя хоста может отличаться от 1000. Пароли
 # передаются через stdin, а не через аргументы и окружение: так они не видны в `ps`/inspect.
 printf '%s\n%s\n%s\n' "$INTERMEDIATE_PASS" "$PROVISIONER_PASS" "$ROOT_PASS" | docker run --rm -i \
-    --entrypoint "" --user 1000:1000 -v "$PKI_CA_VOLUME:/home/step" -v "$PKI_DIR/root:/root-ca:ro" \
+    --entrypoint "" --user 0:0 -v "$PKI_CA_VOLUME:/home/step" -v "$PKI_DIR/root:/root-ca:ro" \
     -e PKI_PROVISIONER="$PKI_PROVISIONER" "$STEP_IMAGE" sh -ec '
         umask 077
         read -r INTERMEDIATE_PASS; read -r PROVISIONER_PASS; read -r ROOT_PASS
@@ -95,6 +95,7 @@ JSON
             ".authority.provisioners = [{type: \"JWK\", name: \$name, key: \$pub[0]}]" \
             config/ca.json > config/ca.json.new
         mv config/ca.json.new config/ca.json
+        chown -R 1000:1000 /home/step
     '
 
 FINGERPRINT="$(step_host -v "$PKI_DIR:/pki:ro" "$STEP_IMAGE" step certificate fingerprint /pki/root_ca.crt)"
