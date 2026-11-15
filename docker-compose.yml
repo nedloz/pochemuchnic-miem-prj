@@ -226,6 +226,11 @@ services:
       - app-network
 
   nginx:
+    depends_on:
+      - auth-svc
+      - chat-svc
+      - library-svc
+      - db-svc
     build:
       context: .
       dockerfile: ./infra/nginx/Dockerfile

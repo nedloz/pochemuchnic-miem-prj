@@ -1,0 +1,8 @@
+# bash scripts/up.sh --cpu: embedding-svc сам выбирает CPU, если CUDA недоступна.
+# Локальная Ollama по-прежнему требует GPU; используйте внешний LLM через llm-proxy.
+services:
+  embedding-svc:
+    deploy:
+      resources:
+        reservations:
+          devices: !reset []
