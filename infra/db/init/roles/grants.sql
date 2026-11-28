@@ -129,6 +129,9 @@ BEGIN
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON library.planner_tags, library.planner_notes, '
                    'library.planner_note_tags, library.grade_user_templates, library.grade_user_scores TO %I', v_library);
     EXECUTE format('GRANT SELECT ON library.grade_subject_templates TO %I', v_library);
+    IF to_regclass('library.grade_pud_formulas') IS NOT NULL THEN
+        EXECUTE format('GRANT SELECT ON library.grade_pud_formulas TO %I', v_library);
+    END IF;
 
     -- ingest-worker: берёт документ из очереди (SELECT ... FOR UPDATE требует UPDATE хотя бы
     -- на одну колонку), двигает его статусы, пересоздаёт чанки и эмбеддинги. Править
