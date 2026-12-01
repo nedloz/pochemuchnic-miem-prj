@@ -6,27 +6,10 @@
 \set ON_ERROR_STOP on
 
 -- ============================================================
--- 0) КОНСТАНТЫ (меняешь только здесь)
---    ВАЖНО: значения без кавычек. Пароли без пробелов.
+-- 0) КОНСТАНТЫ
+--    Имена и пароли ролей сервисов здесь не задаются: они приходят из окружения контейнера
+--    postgres (см. roles/vars.sql), чтобы пароль был один и лежал только в .env.
 -- ============================================================
-
-
-\set db_name        app_db
-
-\set admin_user     app_user
-\set admin_pass     app_password
-
-\set auth_user      auth_user
-\set auth_pass      auth_password
-
-\set library_user   library_user
-\set library_pass   library_password
-
-\set chat_user      chat_user
-\set chat_pass      chat_password
-
-\set graph_user     graph_user
-\set graph_pass     graph_password
 
 -- Сид-администратор. Создаётся при первой инициализации базы, чтобы вход в админ-панель
 -- был возможен сразу после `docker compose up`: роль admin ставится только в БД, а до БД
@@ -41,11 +24,13 @@
 \set seed_admin_email     admin@edu.hse.ru
 \set seed_admin_password  admin
 
--- Размерность векторов модели эмбеддингов (mxbai-embed-large-v1 → 1024).
--- Должна совпадать с EMBEDDING_DIM в корневом .env: ingest-worker и graph-rag-svc
--- сверяют это значение с фактическим типом колонки при запуске и не стартуют при
--- расхождении. Смена модели эмбеддингов требует пересчёта всех чанков и всего графа.
-\set embedding_dim  1024
+-- Размерность векторов модели эмбеддингов (multilingual-e5-base → 768): чанки, быстрые ответы
+-- и ссылки в схеме library. Должна совпадать с EMBEDDING_DIM в корневом .env: ingest-worker и
+-- graph-rag-svc сверяют это значение с фактическим типом колонки при запуске и не стартуют при
+-- расхождении. Смена модели эмбеддингов требует пересчёта всех чанков.
+\set embedding_dim  768
+-- Эмбеддинги имён сущностей графа остались на прежней модели (bge-m3, 1024) и не пересчитываются.
+\set graph_embedding_dim  1024
 
 
 -- =============================================================
@@ -64,6 +49,17 @@ CREATE EXTENSION IF NOT EXISTS citext;    -- CITEXT type
 CREATE EXTENSION IF NOT EXISTS vector;    -- pgvector
 
 -- -------------------------
+-- Роли
+-- Создаются до схем: объекты принадлежат NOLOGIN-роли app_owner, а не суперпользователю,
+-- под которым выполняется init. Права выдаются в самом конце (roles/grants.sql).
+-- -------------------------
+\i /docker-entrypoint-initdb.d/roles/create_roles.sql
+
+-- Дальше и до RESET ROLE все объекты создаёт владелец. Без этого они достались бы
+-- суперпользователю, и default privileges владельца на них бы не действовали.
+SET ROLE app_owner;
+
+-- -------------------------
 -- Schemas
 -- -------------------------
 CREATE SCHEMA IF NOT EXISTS core;
@@ -71,6 +67,21 @@ CREATE SCHEMA IF NOT EXISTS auth;
 CREATE SCHEMA IF NOT EXISTS chat;
 CREATE SCHEMA IF NOT EXISTS library;
 CREATE SCHEMA IF NOT EXISTS graph;
+
+-- Размерность pgvector-колонки из схемы БД. Одна реализация для ingest-worker и graph-rag-svc
+-- (раньше у каждого была своя копия запроса, и копии разошлись). Та же функция для уже
+-- поднятых баз — migrations/007_vector_column_dimension.sql; держать в синхроне.
+CREATE OR REPLACE FUNCTION core.vector_column_dimension(schema_table text, col text)
+RETURNS integer
+LANGUAGE sql
+STABLE
+AS $$
+    SELECT substring(format_type(atttypid, atttypmod) FROM '\((\d+)\)')::integer
+    FROM pg_attribute
+    WHERE attrelid = to_regclass(schema_table)
+      AND attname = col
+      AND NOT attisdropped
+$$;
 
 -- =============================================================
 -- CORE
@@ -187,6 +198,9 @@ CREATE TABLE IF NOT EXISTS auth.user_profiles (
     year INT CHECK (year IS NULL OR (year >= 1 AND year <= 6)),
     group_name TEXT,
     preferences_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- Аватар лежит в MinIO (бакет avatars): avatar_key — ключ объекта, avatar_url — путь API для <img src>.
+    avatar_url TEXT,
+    avatar_key TEXT,
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -302,7 +316,7 @@ CREATE TABLE IF NOT EXISTS chat.feedback (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     message_id UUID NOT NULL REFERENCES chat.chat_messages(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES auth.users(id),
-    helpful INT NOT NULL CHECK (helpful >= 1 AND helpful <= 5),
+    helpful BOOLEAN NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(message_id, user_id)
 );
@@ -373,6 +387,9 @@ CREATE TABLE IF NOT EXISTS library.documents (
     indexed_at TIMESTAMPTZ,
     ingest_error TEXT,
     content_version INT NOT NULL DEFAULT 1,
+    ingest_attempts INT NOT NULL DEFAULT 0,
+    ingest_next_attempt_at TIMESTAMPTZ,
+    ingest_started_at TIMESTAMPTZ,
 
     created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -387,6 +404,53 @@ CREATE INDEX IF NOT EXISTS idx_docs_status
 
 CREATE INDEX IF NOT EXISTS idx_docs_category
     ON library.documents(category);
+
+-- Очередь индексации (ingest-worker). Раньше воркер опрашивал таблицу каждые 5 секунд, не
+-- повторял упавшие документы и навсегда оставлял в processing документ, на котором упал.
+-- ingest_attempts        — число начатых попыток; обнуляется после успешной индексации;
+-- ingest_next_attempt_at — не раньше какого момента повторять (NULL — сразу);
+-- ingest_started_at      — начало текущей попытки: по нему находится брошенный processing.
+-- Та же логика для существующих баз — migrations/006_ingest_queue.sql; держать в синхроне.
+CREATE INDEX IF NOT EXISTS idx_docs_ingest_queue
+    ON library.documents(ingest_next_attempt_at)
+    WHERE ingest_status IN ('pending', 'processing');
+
+-- Документ, который вручную или новой версией вернули из indexed/failed в pending, получает
+-- полный запас попыток. Отложенный повтор самого воркера идёт из processing — его не трогаем.
+CREATE OR REPLACE FUNCTION library.documents_ingest_reset()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.ingest_status = 'pending' AND OLD.ingest_status IN ('indexed', 'failed') THEN
+        NEW.ingest_attempts := 0;
+        NEW.ingest_next_attempt_at := NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_documents_ingest_reset ON library.documents;
+CREATE TRIGGER trg_documents_ingest_reset
+    BEFORE UPDATE OF ingest_status ON library.documents
+    FOR EACH ROW EXECUTE FUNCTION library.documents_ingest_reset();
+
+-- Уведомление воркеру о новой задаче. Шлёт сама БД, поэтому сервисы, создающие документы
+-- (library-svc, db-svc, crawler-svc), об очереди не знают и не менялись. NOTIFY доставляется
+-- при COMMIT, так что воркер не увидит незакоммиченную строку. Имя канала должно совпадать
+-- с INGEST_NOTIFY_CHANNEL у ingest-worker.
+CREATE OR REPLACE FUNCTION library.documents_ingest_notify()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.ingest_status = 'pending' THEN
+        PERFORM pg_notify('ingest_jobs', NEW.id::text);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_documents_ingest_notify ON library.documents;
+CREATE TRIGGER trg_documents_ingest_notify
+    AFTER INSERT OR UPDATE OF ingest_status ON library.documents
+    FOR EACH ROW EXECUTE FUNCTION library.documents_ingest_notify();
 
 CREATE TABLE IF NOT EXISTS library.chunks (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -441,6 +505,61 @@ BEGIN
     END IF;
   END IF;
 END $$;
+
+-- Быстрые ответы: готовый ответ на частый вопрос, минуя RAG. Вариант — формулировка вопроса
+-- (основной вопрос и каждый вариант хранятся отдельными строками), по ней идёт векторный поиск.
+-- embedding заполняет ingest-worker; пока он NULL, вариант не участвует в поиске.
+-- Та же схема для существующих баз — migrations/011_notebook_pipeline.sql; держать в синхроне.
+CREATE TABLE IF NOT EXISTS library.quick_answers (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    question TEXT NOT NULL UNIQUE,
+    answer TEXT NOT NULL,
+    source TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS library.quick_answer_variants (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    quick_answer_id UUID NOT NULL REFERENCES library.quick_answers(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    embedding VECTOR(:embedding_dim),
+    embedding_model TEXT,
+    UNIQUE(quick_answer_id, text)
+);
+
+-- Полезные ссылки (описание → url), подмешиваются в ответ по близости описания к вопросу.
+CREATE TABLE IF NOT EXISTS library.links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    description TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    embedding VECTOR(:embedding_dim),
+    embedding_model TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+-- Уведомление воркеру: строка без вектора ждёт эмбеддинга. Канал тот же, что у документов
+-- (INGEST_NOTIFY_CHANNEL у ingest-worker); в payload — таблица и id строки.
+CREATE OR REPLACE FUNCTION library.embedding_pending_notify()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('ingest_jobs', TG_TABLE_NAME || ':' || NEW.id::text);
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_quick_answer_variants_ingest_notify ON library.quick_answer_variants;
+CREATE TRIGGER trg_quick_answer_variants_ingest_notify
+    AFTER INSERT OR UPDATE ON library.quick_answer_variants
+    FOR EACH ROW WHEN (NEW.embedding IS NULL)
+    EXECUTE FUNCTION library.embedding_pending_notify();
+
+DROP TRIGGER IF EXISTS trg_links_ingest_notify ON library.links;
+CREATE TRIGGER trg_links_ingest_notify
+    AFTER INSERT OR UPDATE ON library.links
+    FOR EACH ROW WHEN (NEW.embedding IS NULL)
+    EXECUTE FUNCTION library.embedding_pending_notify();
 CREATE TABLE IF NOT EXISTS library.document_files (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     document_id UUID NOT NULL REFERENCES library.documents(id) ON DELETE CASCADE,
@@ -547,7 +666,7 @@ CREATE TABLE IF NOT EXISTS graph.entities (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     entity_type TEXT NOT NULL,             -- fixed ontology: Студент, Преподаватель, Учебный офис, Приказ, ...
     canonical_name TEXT NOT NULL,
-    name_embedding VECTOR(:embedding_dim), -- same model/dims as library.chunk_embeddings; NULL until backfilled
+    name_embedding VECTOR(:graph_embedding_dim), -- bge-m3 (1024), отдельно от library.chunk_embeddings; NULL until backfilled
     embedding_model TEXT,
     attributes_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -701,186 +820,195 @@ WHERE email = :'seed_admin_email'
 ON CONFLICT (user_id) DO NOTHING;
 
 -- ============================================================
--- 2) РОЛИ + ПРАВА (после создания схем/таблиц)
+-- 2) СЛУЖЕБНЫЕ ОБЪЕКТЫ db-svc
+--    Те же определения — в migrations/008_roles_and_audit.sql для уже поднятых баз;
+--    держать в синхроне.
 -- ============================================================
 
--- 2.1) Роли (CREATE ROLE IF NOT EXISTS) через psql \gexec
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'admin_user', :'admin_pass')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'admin_user')
-\gexec
+-- Журнал задач импорта. Раньше db-svc создавал его сам при старте под ролью-владельцем
+-- базы; теперь у сервиса нет права на DDL, и таблица создаётся здесь.
+CREATE TABLE IF NOT EXISTS public.dbsvc_jobs (
+    id UUID PRIMARY KEY,
+    job_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    stage TEXT,
+    message TEXT,
+    progress_current INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result JSONB,
+    error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
+);
 
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'auth_user', :'auth_pass')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'auth_user')
-\gexec
+-- Журнал действий администратора в db-svc: кто, когда и что изменил. Только добавление:
+-- у роли db-svc на таблицу есть лишь INSERT и SELECT, а триггер ниже запрещает UPDATE,
+-- DELETE и TRUNCATE даже владельцу, пока он не отключит триггер осознанно.
+-- actor_user_id без внешнего ключа: след должен пережить удаление пользователя.
+CREATE SCHEMA IF NOT EXISTS audit;
 
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'library_user', :'library_pass')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'library_user')
-\gexec
+CREATE TABLE IF NOT EXISTS audit.db_actions (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'token', 'anonymous')),
+    actor_user_id UUID,
+    actor_role TEXT,
+    client_ip TEXT,
+    action TEXT NOT NULL,
+    success BOOLEAN NOT NULL DEFAULT TRUE,
+    target_schema TEXT,
+    target_table TEXT,
+    target_pk TEXT,
+    object_key TEXT,
+    details JSONB NOT NULL DEFAULT '{}'::jsonb
+);
 
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'chat_user', :'chat_pass')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'chat_user')
-\gexec
+CREATE INDEX IF NOT EXISTS idx_db_actions_occurred_at ON audit.db_actions(occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_db_actions_actor ON audit.db_actions(actor_user_id);
+CREATE INDEX IF NOT EXISTS idx_db_actions_target ON audit.db_actions(target_schema, target_table);
 
-SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'graph_user', :'graph_pass')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'graph_user')
-\gexec
+CREATE OR REPLACE FUNCTION audit.forbid_change()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'audit.db_actions допускает только добавление записей';
+END;
+$$;
 
--- 2.2) Запретить PUBLIC лишнее на БД
-SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'db_name')
-\gexec
+DROP TRIGGER IF EXISTS trg_db_actions_immutable ON audit.db_actions;
+CREATE TRIGGER trg_db_actions_immutable
+    BEFORE UPDATE OR DELETE ON audit.db_actions
+    FOR EACH ROW EXECUTE FUNCTION audit.forbid_change();
 
+DROP TRIGGER IF EXISTS trg_db_actions_no_truncate ON audit.db_actions;
+CREATE TRIGGER trg_db_actions_no_truncate
+    BEFORE TRUNCATE ON audit.db_actions
+    FOR EACH STATEMENT EXECUTE FUNCTION audit.forbid_change();
 
-SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'db_name')
-\gexec
+-- ============================================================
+-- Тексты писем (HTML), которые редактируются в админке (db-svc, вкладка «Письма»)
+-- и читаются auth-svc при отправке. Нет строки — auth-svc отправляет встроенный текст.
+-- ============================================================
 
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'auth_user')
-\gexec
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'library_user')
-\gexec
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'chat_user')
-\gexec
-SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db_name', :'graph_user')
-\gexec
--- (опционально) админу:
-SELECT format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', :'db_name', :'admin_user')
-\gexec
+CREATE TABLE IF NOT EXISTS core.email_templates (
+    event_type TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    subject_template TEXT NOT NULL,
+    body_html TEXT NOT NULL,
+    placeholders JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
--- 2.4) Доступ к схемам
-SELECT format('GRANT USAGE ON SCHEMA core, auth, library, chat, graph TO %I', :'admin_user')
-\gexec
+INSERT INTO core.email_templates (event_type, title, subject_template, body_html, placeholders)
+VALUES
+    (
+        'email_verification',
+        'Подтверждение электронной почты',
+        'Подтверждение электронной почты',
+        '<h2>Подтверждение электронной почты</h2><p>Для подтверждения адреса электронной почты нажмите на кнопку ниже.</p><p><a href="{verification_url}" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;">Подтвердить почту</a></p><p>Если вы не регистрировались в системе, просто проигнорируйте это письмо.</p>',
+        '{"verification_url": "Ссылка для подтверждения почты. Действует ограниченное время"}'
+    ),
+    (
+        'password_reset',
+        'Сброс пароля',
+        'Сброс пароля',
+        '<h2>Сброс пароля</h2><p>Для создания нового пароля нажмите на кнопку ниже.</p><p><a href="{reset_url}" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;">Сбросить пароль</a></p><p>Если вы не запрашивали сброс пароля, просто проигнорируйте это письмо.</p>',
+        '{"reset_url": "Ссылка для установки нового пароля. Действует ограниченное время"}'
+    )
+ON CONFLICT (event_type) DO NOTHING;
 
-SELECT format('GRANT USAGE ON SCHEMA core TO %I, %I, %I, %I', :'auth_user', :'library_user', :'chat_user', :'graph_user')
-\gexec
+-- -------------------------
+-- Планировщик (календарь) и калькулятор оценок: данные пользователей library-svc
+-- -------------------------
 
-SELECT format('GRANT USAGE ON SCHEMA auth TO %I', :'auth_user')
-\gexec
-SELECT format('GRANT USAGE ON SCHEMA library TO %I', :'library_user')
-\gexec
-SELECT format('GRANT USAGE ON SCHEMA chat TO %I', :'chat_user')
-\gexec
-SELECT format('GRANT USAGE ON SCHEMA graph TO %I', :'graph_user')
-\gexec
-SELECT format('GRANT USAGE ON SCHEMA rag TO %I', :'graph_user')
-\gexec
--- graph-rag-svc reads chunks/documents from library (read-only), never writes there
-SELECT format('GRANT USAGE ON SCHEMA library TO %I', :'graph_user')
-\gexec
+-- Теги пользователя. Название уникально у пользователя без учёта регистра.
+CREATE TABLE IF NOT EXISTS library.planner_tags (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 30),
+    color       TEXT NOT NULL CHECK (color ~ '^#[0-9A-Fa-f]{6}$'),
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS planner_tags_user_name
+    ON library.planner_tags (user_id, lower(name));
 
--- 2.5) Права на существующие таблицы/последовательности
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA core, auth, library, chat, graph TO %I', :'admin_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA core, auth, library, chat, graph TO %I', :'admin_user')
-\gexec
+-- Записи. Даты без времени и часового пояса: запись «на 4 ноября» не должна уезжать на 3-е.
+CREATE TABLE IF NOT EXISTS library.planner_notes (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 80),
+    start_date  DATE NOT NULL,
+    end_date    DATE NOT NULL,
+    description TEXT NOT NULL DEFAULT '' CHECK (char_length(description) <= 500),
+    color       TEXT NULL CHECK (color IS NULL OR color ~ '^#[0-9A-Fa-f]{6}$'),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (end_date >= start_date)
+);
+CREATE INDEX IF NOT EXISTS planner_notes_user_period
+    ON library.planner_notes (user_id, start_date, end_date);
 
-SELECT format('GRANT SELECT ON ALL TABLES IN SCHEMA core TO %I, %I, %I, %I', :'auth_user', :'library_user', :'chat_user', :'graph_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA core TO %I, %I, %I, %I', :'auth_user', :'library_user', :'chat_user', :'graph_user')
-\gexec
+-- Теги записи по порядку: position 0 — главный тег, его цвет у записи.
+-- Принадлежность тега и записи одному пользователю проверяет приложение.
+CREATE TABLE IF NOT EXISTS library.planner_note_tags (
+    note_id   UUID NOT NULL REFERENCES library.planner_notes(id) ON DELETE CASCADE,
+    tag_id    UUID NOT NULL REFERENCES library.planner_tags(id) ON DELETE CASCADE,
+    position  SMALLINT NOT NULL,
+    PRIMARY KEY (note_id, tag_id),
+    UNIQUE (note_id, position)
+);
 
--- graph-rag-svc: read-only on library (chunks/documents), full CRUD on its own `graph` schema
-SELECT format('GRANT SELECT ON ALL TABLES IN SCHEMA library TO %I', :'graph_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA library TO %I', :'graph_user')
-\gexec
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA graph TO %I', :'graph_user')
-\gexec
-SELECT format('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA rag TO %I', :'graph_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA rag GRANT SELECT, INSERT ON TABLES TO %I', :'graph_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA graph TO %I', :'graph_user')
-\gexec
+-- Шаблоны предметов из ПУД (наполняет парсер, правка через админку). Пока пустая.
+CREATE TABLE IF NOT EXISTS library.grade_subject_templates (
+    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    subject        TEXT NOT NULL,
+    course         SMALLINT NOT NULL CHECK (course BETWEEN 1 AND 6),
+    program_id     UUID NULL REFERENCES core.programs(id),
+    academic_year  TEXT NOT NULL CHECK (academic_year ~ '^\d{4}/\d{4}$'),
+    source_url     TEXT NULL,
+    rounding       TEXT NOT NULL DEFAULT 'half_up' CHECK (rounding IN ('half_up', 'floor')),
+    components     JSONB NOT NULL,
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS grade_subject_templates_unique
+    ON library.grade_subject_templates
+    (subject, course, coalesce(program_id, '00000000-0000-0000-0000-000000000000'), academic_year);
 
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA auth TO %I', :'auth_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA auth TO %I', :'auth_user')
-\gexec
+-- Свои шаблоны пользователя.
+CREATE TABLE IF NOT EXISTS library.grade_user_templates (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 60),
+    components  JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS grade_user_templates_name
+    ON library.grade_user_templates (user_id, lower(name));
 
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA library TO %I', :'library_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA library TO %I', :'library_user')
-\gexec
+-- Введённые оценки: строка на пользователя и шаблон (шаблон предмета или свой, поэтому без FK).
+-- scores: { "activity": 8, "labs": [9, 7.5, null], "exam": null }
+CREATE TABLE IF NOT EXISTS library.grade_user_scores (
+    user_id      UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    template_id  UUID NOT NULL,
+    scores       JSONB NOT NULL DEFAULT '{}',
+    target       SMALLINT NULL CHECK (target BETWEEN 1 AND 10),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, template_id)
+);
 
-SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA chat TO %I', :'chat_user')
-\gexec
-SELECT format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA chat TO %I', :'chat_user')
-\gexec
+-- ============================================================
+-- 3) ПРАВА
+--    Выдаются суперпользователем после того, как все объекты созданы.
+-- ============================================================
 
--- 2.6) Default privileges (для будущих объектов владельца, который создаёт таблицы)
--- ADMIN: полный доступ на будущее
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA core GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'admin_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA core GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'admin_user')
-\gexec
+RESET ROLE;
 
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA auth GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'admin_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA auth GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'admin_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'admin_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'admin_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA chat GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'admin_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA chat GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'admin_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA graph GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'admin_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA graph GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'admin_user')
-\gexec
-
--- core: чтение на будущее всем сервисам
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA core GRANT SELECT ON TABLES TO %I, %I, %I, %I', :'auth_user', :'library_user', :'chat_user', :'graph_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA core GRANT USAGE, SELECT ON SEQUENCES TO %I, %I, %I, %I', :'auth_user', :'library_user', :'chat_user', :'graph_user')
-\gexec
-
--- library: чтение на будущее graph-rag-svc (read-only)
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT SELECT ON TABLES TO %I', :'graph_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT USAGE, SELECT ON SEQUENCES TO %I', :'graph_user')
-\gexec
-
--- приватные схемы: полные права своему сервису на будущее
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA auth GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'auth_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA auth GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'auth_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'library_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA library GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'library_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA chat GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'chat_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA chat GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'chat_user')
-\gexec
-
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA graph GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I', :'graph_user')
-\gexec
-SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA graph GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO %I', :'graph_user')
-\gexec
-
--- 2.7) search_path
-SELECT format('ALTER ROLE %I SET search_path = core, auth, library, chat, graph, public', :'admin_user')
-\gexec
-
-SELECT format('ALTER ROLE %I SET search_path = auth, core, public', :'auth_user')
-\gexec
-SELECT format('ALTER ROLE %I SET search_path = library, core, public', :'library_user')
-\gexec
-SELECT format('ALTER ROLE %I SET search_path = chat, core, public', :'chat_user')
-\gexec
-SELECT format('ALTER ROLE %I SET search_path = graph, library, core, public', :'graph_user')
-\gexec
--- 2.3) Закрываем схемы для PUBLIC
-REVOKE ALL ON SCHEMA core FROM PUBLIC;
-REVOKE ALL ON SCHEMA auth FROM PUBLIC;
-REVOKE ALL ON SCHEMA library FROM PUBLIC;
-REVOKE ALL ON SCHEMA chat FROM PUBLIC;
-REVOKE ALL ON SCHEMA graph FROM PUBLIC;
+\i /docker-entrypoint-initdb.d/roles/grants.sql
