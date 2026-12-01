@@ -316,7 +316,7 @@ CREATE TABLE IF NOT EXISTS chat.feedback (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     message_id UUID NOT NULL REFERENCES chat.chat_messages(id) ON DELETE CASCADE,
     user_id UUID NOT NULL REFERENCES auth.users(id),
-    helpful INT NOT NULL CHECK (helpful >= 1 AND helpful <= 5),
+    helpful BOOLEAN NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE(message_id, user_id)
 );
